@@ -39,5 +39,10 @@ class PacerConfig:
     # --- retry ---
     retry_base_minutes: int = 30
 
+    # --- lifecycle (multi-pod) ---
+    drain_timeout_s: int = 100         # after SIGTERM; Fargate SIGKILLs at stopTimeout (max 120 s)
+    heartbeat_s: int = 30              # pod liveness row in the DB, also the recovery sweep period
+    pod_dead_after_s: int = 120        # no heartbeat for this long = pod is gone, its rows are recovered
+
     lender_id: str = "LENDER_A"
     extra: dict = field(default_factory=dict)

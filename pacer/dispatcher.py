@@ -16,44 +16,69 @@ from .telephony import MockTelephony, RateLimited, TelephonyError
 log = logging.getLogger("pacer.dispatcher")
 
 
+class Draining(Exception):
+    """Shutdown began before this call was placed."""
+
+
 class Dispatcher:
     def __init__(self, store: Store, queue: asyncio.Queue, telephony: MockTelephony,
-                 slots: SlotPool, clock: SimClock, cfg: PacerConfig):
+                 slots: SlotPool, clock: SimClock, cfg: PacerConfig, pod_id: str = "local"):
         self.store = store
         self.queue = queue
         self.tel = telephony
         self.slots = slots
         self.clock = clock
         self.cfg = cfg
+        self.pod_id = pod_id
         self.rng = random.Random()
+        self.draining = asyncio.Event()
+        self.last_slot_release = clock.now()  # health: a pool that's full and never frees = leaked slots
         store.ensure_start_tokens(cfg.dial_starts_per_window)
+
+    def begin_drain(self) -> None:
+        """SIGTERM: take no new work; calls already ringing are left to finish."""
+        self.draining.set()
 
     async def handle(self, item: QueueItem) -> None:
         await self.slots.acquire()
         try:
+            if self.draining.is_set():
+                return  # the queue item is a hint; the row is untouched, another pod picks it up
             if not can_start_call(self.clock.now(), self.cfg):
                 return  # backlog left over from before the cutoff; the scheduler re-offers it tomorrow
             # Queue items are only hints: duplicates and stale items are normal, the claim decides.
-            b = await self.store.claim(item.borrower_id, self.clock.now(), self.cfg.max_attempts_per_day)
+            b = await self.store.claim(item.borrower_id, self.clock.now(), self.cfg.max_attempts_per_day,
+                                       self.pod_id)
             if b is not None:
                 await self._call(b)
         finally:
             self.slots.release()  # exactly once per acquire, whatever happened below
+            self.last_slot_release = self.clock.now()
 
     async def _wait_for_start_token(self) -> None:
         while True:
+            if self.draining.is_set():
+                raise Draining()
             wait = await self.store.take_dial_start(
                 self.clock.now(), self.cfg.dial_starts_per_window,
                 self.cfg.dial_start_window_s + self.cfg.dial_start_guard_s)
             if wait is None:
                 return
-            await self.clock.sleep(wait + self.rng.uniform(0, 2))  # jitter so waiters don't all wake together
+            wait += self.rng.uniform(0, 2)  # jitter so waiters don't all wake together
+            try:  # sleep, but wake at once if a drain starts
+                await asyncio.wait_for(self.draining.wait(), timeout=wait / self.clock.speed)
+            except asyncio.TimeoutError:
+                pass
 
     async def _call(self, b: Borrower) -> None:
-        attempt_no, attempt_id = b.attempts, None  # claim() already counted this attempt
+        attempt_no, attempt_id, dialing = b.attempts, None, False  # claim() already counted this attempt
         try:
             attempt_id = await self.store.insert_attempt(b.id, attempt_no, self.clock.now())
-            await self._wait_for_start_token()
+            try:
+                await self._wait_for_start_token()
+            except Draining:
+                await self._give_back(b.id, attempt_id, self.clock.now(), "shutdown")
+                return
             now = self.clock.now()
             if not can_start_call(now, self.cfg):
                 # Cutoff passed while waiting for a start token: no call placed, so refund and try tomorrow.
@@ -63,6 +88,7 @@ class Dispatcher:
                 return
 
             log.info("dialing borrower=%s attempt=%d", b.id, attempt_no)
+            dialing = True
             try:
                 result = await asyncio.wait_for(
                     self.tel.dial(b.id, b.phone),
@@ -92,11 +118,29 @@ class Dispatcher:
             await self.store.finish_attempt(attempt_id, self.clock.now(), result.outcome)
             await self._after_call(b.id, attempt_no, result.outcome)
             log.info("call ended borrower=%s attempt=%d outcome=%s", b.id, attempt_no, result.outcome)
+        except asyncio.CancelledError:
+            # Drain deadline hit (or the process is being torn down). Leave the row consistent
+            # before we go, so it isn't stranded in_progress until another pod's recovery sweep.
+            now = self.clock.now()
+            if dialing:  # call was placed and got cut off: it counts, retry with normal backoff
+                if attempt_id is not None:
+                    await self.store.finish_attempt(attempt_id, now, "interrupted")
+                await self._after_call(b.id, attempt_no, "interrupted")
+                log.warning("call interrupted by shutdown borrower=%s attempt=%d", b.id, attempt_no)
+            else:
+                await self._give_back(b.id, attempt_id, now, "shutdown")
+            raise
         except Exception:
             log.exception("dial crashed borrower=%s", b.id)
             if attempt_id is not None:
                 await self.store.finish_attempt(attempt_id, self.clock.now(), "error")
             await self._after_call(b.id, attempt_no, "failed")
+
+    async def _give_back(self, borrower_id: int, attempt_id, now, reason: str) -> None:
+        """No call was placed: refund the attempt and make the borrower due now, for any pod."""
+        if attempt_id is not None:
+            await self.store.finish_attempt(attempt_id, now, reason)
+        await self.store.return_unplaced_attempt(borrower_id, now, reason)
 
     async def _after_call(self, borrower_id: int, attempt_no: int, outcome: str) -> None:
         if outcome not in RETRYABLE:
@@ -110,7 +154,7 @@ class Dispatcher:
         await self.store.schedule_retry(borrower_id, at, outcome)
 
     async def worker(self, wid: int, stop: asyncio.Event) -> None:
-        while not stop.is_set():
+        while not stop.is_set() and not self.draining.is_set():
             try:
                 item = await asyncio.wait_for(self.queue.get(), timeout=1.0)
             except asyncio.TimeoutError:

@@ -1,6 +1,8 @@
 import logging
 import os
 import re
+import sys
+from typing import Optional
 
 # Indian mobile numbers, with or without +91 / 0 prefix. Log lines identify borrowers by id only;
 # this is a safety net for anything that slips through (vendor error text, tracebacks).
@@ -16,12 +18,16 @@ class RedactingFormatter(logging.Formatter):
         return redact(super().format(record))
 
 
-def setup_logging(path: str = "logs/pacer.log") -> logging.Logger:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+def setup_logging(path: Optional[str] = "logs/pacer.log") -> logging.Logger:
+    """path=None logs to stdout (the container: read-only filesystem, awslogs ships stdout)."""
     logger = logging.getLogger("pacer")
     logger.handlers.clear()
     logger.setLevel(logging.INFO)
-    fh = logging.FileHandler(path, mode="w")
+    if path:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fh = logging.FileHandler(path, mode="w")
+    else:
+        fh = logging.StreamHandler(sys.stdout)
     fh.setFormatter(RedactingFormatter("%(levelname)s %(name)s %(message)s"))
     logger.addHandler(fh)
     logger.propagate = False
