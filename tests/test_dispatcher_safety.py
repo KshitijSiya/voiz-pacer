@@ -4,7 +4,9 @@ from collections import Counter
 from datetime import datetime
 
 from pacer.config import PacerConfig
+from pacer.dispatcher import Dispatcher
 from pacer.scheduler import Scheduler
+from pacer.slots import SlotPool
 from pacer.telephony import MockTelephony
 from tests.fakes import at, borrower, make_env
 
@@ -134,6 +136,38 @@ def test_dispatcher_paces_call_starts_under_vendor_limit():
         for i in range(1, 121):
             await env.queue.put(env.item(i))
         await env.run_workers(40, until=lambda e: False, max_real_s=0.15)  # ~3 sim minutes
+        assert len(env.tel.cdrs) >= 30
+        assert env.tel.rate_limited == 0
+    asyncio.run(go())
+
+
+def test_rate_limited_retries_back_off_with_jitter():
+    """After a 429 every borrower waits at least one vendor window, and they don't all retry at once."""
+    async def go():
+        env = make_env([borrower(i) for i in range(1, 11)], mode="429")
+        start = env.clock.now()
+        await asyncio.gather(*(env.dispatcher.handle(env.item(i)) for i in range(1, 11)))
+        retry_at = [datetime.fromisoformat(env.row(i)["next_attempt_at"]) for i in range(1, 11)]
+        assert all((t - start).total_seconds() >= 60 for t in retry_at)
+        assert len(set(retry_at)) > 1
+    asyncio.run(go())
+
+
+def test_two_pods_share_one_vendor_start_budget():
+    """The 30 starts/min limit is per trunk, not per pod: two pods together must stay under it."""
+    async def go():
+        env = make_env([borrower(i) for i in range(1, 241)], speed=1200)
+        env.tel = env.dispatcher.tel = MockTelephony(env.clock, seed=7, hang_rate=0.0)
+        pod_b = Dispatcher(env.store, env.queue, env.tel, SlotPool(env.cfg.max_concurrency), env.clock, env.cfg)
+        for i in range(1, 241):
+            await env.queue.put(env.item(i))
+        stop = asyncio.Event()
+        tasks = [asyncio.create_task(d.worker(w, stop)) for d in (env.dispatcher, pod_b) for w in range(40)]
+        await asyncio.sleep(0.15)  # ~3 sim minutes
+        stop.set()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         assert len(env.tel.cdrs) >= 30
         assert env.tel.rate_limited == 0
     asyncio.run(go())
