@@ -590,3 +590,203 @@ resource "aws_ecs_service" "pacer" {
 # 429 retry loop, more tasks meant 6 x 40 local slots against a 40-channel trunk (more 429s,
 # more CPU), and the 18:00 scale-in killed 30+ calls mid-conversation. Throughput is capped by
 # the trunk, so the service runs a fixed pod_count. Scale the trunk, not the tasks.
+
+# ---------------------------------------------------------------- alarms
+# On 24-Nov nothing alerted: ops found the collapse by watching dials/hour, compliance found the
+# 19:20 calls in a CDR audit, and the DPO found PII in a log export. Each alarm below watches
+# one of those failure modes. Log-based ones count lines the pacer already writes.
+resource "aws_sns_topic" "alarms" {
+  name              = "${local.name}-alarms"
+  kms_master_key_id = aws_kms_key.pacer.id
+}
+
+resource "aws_sns_topic_subscription" "oncall" {
+  count     = var.alarm_email == "" ? 0 : 1
+  topic_arn = aws_sns_topic.alarms.arn
+  protocol  = "email"
+  endpoint  = var.alarm_email
+}
+
+locals {
+  log_metrics = {
+    DialsPlaced   = "\"dialing borrower=\""
+    RateLimited   = "\"dial rate limited\""
+    DialTimeouts  = "\"dial timed out\""
+    Errors        = "ERROR"
+    PhoneRedacted = "\"<phone>\""
+    PodsRecovered = "\"stranded in_progress by a dead pod\""
+    CallsCutOff   = "\"call interrupted by shutdown\""
+  }
+
+  # name => [metric, threshold, period_s, evaluation_periods, description]
+  log_alarms = {
+    vendor-429-storm = ["RateLimited", 30, 300, 1, "More than 30 vendor 429s in 5 min: start budget broken, or another user on the trunk (C5)"]
+    dial-timeouts    = ["DialTimeouts", 20, 900, 1, "More than 20 hung INVITEs in 15 min: carrier trouble; each holds a channel for 10 min (C1)"]
+    errors           = ["Errors", 5, 300, 1, "Pacer ERROR lines: unexpected exceptions on the dial path"]
+    pii-in-logs      = ["PhoneRedacted", 0, 300, 1, "A phone number reached a log line (masked by the safety net): a code path logs PII, fix it (DPDP, C7)"]
+    pod-died         = ["PodsRecovered", 0, 300, 1, "Rows recovered from a pod that died without draining (OOM, SIGKILL, AZ loss)"]
+    calls-cut-off    = ["CallsCutOff", 0, 300, 1, "Calls cut off at shutdown: a deploy or stop during calling hours, or calls longer than the drain"]
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "pacer" {
+  for_each       = local.log_metrics
+  name           = "${local.name}-${each.key}"
+  log_group_name = aws_cloudwatch_log_group.pacer.name
+  pattern        = each.value
+  metric_transformation {
+    name          = each.key
+    namespace     = "VOIZ/Pacer"
+    value         = "1"
+    default_value = "0"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "log" {
+  for_each            = local.log_alarms
+  alarm_name          = "${local.name}-${each.key}"
+  alarm_description   = each.value[4]
+  namespace           = "VOIZ/Pacer"
+  metric_name         = each.value[0]
+  statistic           = "Sum"
+  period              = each.value[2]
+  evaluation_periods  = each.value[3]
+  threshold           = each.value[1]
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+  ok_actions          = [aws_sns_topic.alarms.arn]
+  depends_on          = [aws_cloudwatch_log_metric_filter.pacer]
+}
+
+# The 24-Nov symptom: dials/hour fell to ~0 by 11:00 while health checks were green.
+# Checked only 08:30-18:30 IST (03:00-13:00 UTC), when the pacer must be dialing.
+# terraform validate doesn't check metric-math expressions: try it in the console first.
+resource "aws_cloudwatch_metric_alarm" "dials_stalled" {
+  alarm_name          = "${local.name}-dials-stalled"
+  alarm_description   = "No dials for 30 min during calling hours: pacer stalled (24-Nov: leaked slots)"
+  comparison_operator = "LessThanThreshold"
+  threshold           = 1
+  evaluation_periods  = 2
+  treat_missing_data  = "breaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+  ok_actions          = [aws_sns_topic.alarms.arn]
+
+  metric_query {
+    id = "dials"
+    metric {
+      namespace   = "VOIZ/Pacer"
+      metric_name = "DialsPlaced"
+      period      = 900
+      stat        = "Sum"
+    }
+  }
+  metric_query {
+    id          = "in_hours"
+    expression  = "IF(HOUR(FILL(dials, 0)) >= 3 AND HOUR(FILL(dials, 0)) < 13, FILL(dials, 0), 1)"
+    label       = "Dials per 15 min, calling hours only"
+    return_data = true
+  }
+}
+
+# Compliance tripwire: any dial outside [08:00, 19:00) IST = [02:30, 13:30) UTC pages at once.
+# The code checks the window at dial time (C6); this catches a regression or a clock problem
+# before the lender's CDR audit does. 5-min buckets: a dial at 18:59 IST lands in 13:25 UTC.
+resource "aws_cloudwatch_metric_alarm" "dial_out_of_window" {
+  alarm_name          = "${local.name}-dial-outside-calling-window"
+  alarm_description   = "A dial started outside 08:00-19:00 IST (RBI Fair Practices Code). Page compliance and on-call."
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 0
+  evaluation_periods  = 1
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+
+  metric_query {
+    id = "dials"
+    metric {
+      namespace   = "VOIZ/Pacer"
+      metric_name = "DialsPlaced"
+      period      = 300
+      stat        = "Sum"
+    }
+  }
+  metric_query {
+    id          = "outside"
+    expression  = "IF((HOUR(dials) * 60 + MINUTE(dials)) < 150 OR (HOUR(dials) * 60 + MINUTE(dials)) >= 810, dials, 0)"
+    label       = "Dials outside the calling window"
+    return_data = true
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "dlq_not_empty" {
+  alarm_name          = "${local.name}-dial-dlq-not-empty"
+  alarm_description   = "Dial messages failed 5 receives: poison message or a consumer crash loop"
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  dimensions          = { QueueName = aws_sqs_queue.dial_dlq.name }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "queue_not_draining" {
+  alarm_name          = "${local.name}-dial-queue-not-draining"
+  alarm_description   = "Oldest dial message older than one visibility cycle: nobody is consuming (24-Nov: queue full, barely dialing)"
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateAgeOfOldestMessage"
+  dimensions          = { QueueName = aws_sqs_queue.dial_queue.name }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 3
+  threshold           = local.visibility_s
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "tasks_below_desired" {
+  alarm_name          = "${local.name}-running-tasks-low"
+  alarm_description   = "Fewer pacer tasks than desired for 5 min: capacity halved (crash loop, failed deploy)"
+  namespace           = "ECS/ContainerInsights"
+  metric_name         = "RunningTaskCount"
+  dimensions          = { ClusterName = aws_ecs_cluster.voiz.name, ServiceName = aws_ecs_service.pacer.name }
+  statistic           = "Minimum"
+  period              = 60
+  evaluation_periods  = 5
+  threshold           = local.pod_count
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "db_cpu" {
+  alarm_name          = "${local.name}-db-cpu-high"
+  alarm_description   = "RDS CPU > 80 % for 15 min: every claim and start token goes through this DB"
+  namespace           = "AWS/RDS"
+  metric_name         = "CPUUtilization"
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.pacer.identifier }
+  statistic           = "Average"
+  period              = 300
+  evaluation_periods  = 3
+  threshold           = 80
+  comparison_operator = "GreaterThanThreshold"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "db_storage" {
+  alarm_name          = "${local.name}-db-storage-low"
+  alarm_description   = "RDS free storage < 2 GiB"
+  namespace           = "AWS/RDS"
+  metric_name         = "FreeStorageSpace"
+  dimensions          = { DBInstanceIdentifier = aws_db_instance.pacer.identifier }
+  statistic           = "Minimum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 2147483648
+  comparison_operator = "LessThanThreshold"
+  alarm_actions       = [aws_sns_topic.alarms.arn]
+}
