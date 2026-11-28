@@ -68,22 +68,25 @@ async def serve() -> None:
     pod = PodLifecycle(store, clock, cfg, pod_id)
     await pod.register()
 
-    shutdown, stop_sched, stop_pod = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    shutdown, stop_pod = asyncio.Event(), asyncio.Event()
     install_signal_handlers(shutdown)
 
     workers = [asyncio.create_task(dispatcher.worker(i, asyncio.Event())) for i in range(cfg.workers)]
-    background = [asyncio.create_task(pod.run(stop_pod))]
+    heartbeat = asyncio.create_task(pod.run(stop_pod))
+    scheduler = []
     if os.getenv("RUN_SCHEDULER", "true") == "true":  # safe on every pod: the DB claim dedupes
-        background.append(asyncio.create_task(Scheduler("sched", store, queue, clock, cfg).run(stop_sched)))
-    health = await start_server(dispatcher, pod, workers + background, int(os.getenv("HEALTH_PORT", DEFAULT_PORT)))
+        scheduler.append(asyncio.create_task(Scheduler("sched", store, queue, clock, cfg).run(asyncio.Event())))
+    health = await start_server(dispatcher, pod, workers + [heartbeat] + scheduler,
+                                int(os.getenv("HEALTH_PORT", DEFAULT_PORT)))
     log.info("pacer started pod=%s slots=%d", pod_id, cfg.max_concurrency)
 
     await shutdown.wait()
-    log.info("SIGTERM: draining, %d calls in progress", slots.in_use)
-    stop_sched.set()
+    log.info("shutdown signal: draining, %d calls in progress", slots.in_use)
+    for t in scheduler:  # cancel, don't wait: it only enqueues hints, and it sleeps 60 s between ticks
+        t.cancel()
     cut = await drain(dispatcher, workers, cfg.drain_timeout_s)
     stop_pod.set()  # heartbeat kept running during the drain so nobody "recovered" our live calls
-    await asyncio.gather(*background, return_exceptions=True)
+    await asyncio.gather(heartbeat, *scheduler, return_exceptions=True)
     await pod.deregister()
     health.close()
     log.info("drained; %d calls cut off at the deadline and scheduled for retry", cut)
