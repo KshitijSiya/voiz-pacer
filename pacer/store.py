@@ -6,7 +6,7 @@ Timestamps are stored as ISO-8601 strings in IST.
 """
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Optional
 
 from .clock import SimClock
@@ -33,7 +33,12 @@ CREATE TABLE call_attempts (
     ended_at    TEXT,
     outcome     TEXT
 );
+CREATE TABLE dial_start_tokens (
+    id           INTEGER PRIMARY KEY,
+    last_used_at TEXT NOT NULL
+);
 """
+NEVER = "1970-01-01T00:00:00+00:00"
 
 
 @dataclass
@@ -68,6 +73,14 @@ class Store:
         )
         self.db.commit()
 
+    def ensure_start_tokens(self, n: int) -> None:
+        """Idempotent; in production this is a migration."""
+        self.db.executemany(
+            "INSERT OR IGNORE INTO dial_start_tokens (id, last_used_at) VALUES (?, ?)",
+            [(i, NEVER) for i in range(1, n + 1)],
+        )
+        self.db.commit()
+
     # ---- reads ---------------------------------------------------------
     async def get(self, borrower_id: int) -> Borrower:
         await self._rt()
@@ -85,7 +98,7 @@ class Store:
 
     # ---- writes --------------------------------------------------------
     async def claim(self, borrower_id: int, now: datetime, max_attempts: int) -> Optional[Borrower]:
-        """Atomically take a borrower for dialing, only if still due and eligible.
+        """Atomically take a borrower for dialing and count the attempt, only if still due and eligible.
 
         Check and write are one conditional UPDATE, so of any number of workers or pods
         racing for the same borrower exactly one wins. None = someone else has it,
@@ -93,18 +106,47 @@ class Store:
         """
         await self._rt()
         rows = self.db.execute(
-            "UPDATE borrowers SET status = 'in_progress' WHERE id = ? AND status = 'pending'"
-            " AND next_attempt_at <= ? AND attempts < ? RETURNING *",
+            "UPDATE borrowers SET status = 'in_progress', attempts = attempts + 1"
+            " WHERE id = ? AND status = 'pending' AND next_attempt_at <= ? AND attempts < ? RETURNING *",
             (borrower_id, now.isoformat(), max_attempts),
         ).fetchall()
         self.db.commit()
         return Borrower(**dict(rows[0])) if rows else None
 
-    async def increment_attempts(self, borrower_id: int) -> int:
+    async def return_unplaced_attempt(self, borrower_id: int, retry_at: datetime) -> None:
+        """The vendor refused the dial (429), so no call was placed: give the attempt back."""
         await self._rt()
-        self.db.execute("UPDATE borrowers SET attempts = attempts + 1 WHERE id = ?", (borrower_id,))
+        self.db.execute(
+            "UPDATE borrowers SET status = 'pending', attempts = attempts - 1, next_attempt_at = ?,"
+            " last_outcome = 'rate_limited' WHERE id = ? AND status = 'in_progress'",
+            (retry_at.isoformat(), borrower_id),
+        )
         self.db.commit()
-        return self.db.execute("SELECT attempts FROM borrowers WHERE id = ?", (borrower_id,)).fetchone()[0]
+
+    async def take_dial_start(self, now: datetime, budget: int, window_s: int) -> Optional[float]:
+        """Use one of `budget` start tokens shared by every pod; each token is usable once per window.
+
+        So the fleet as a whole never starts more than `budget` calls in any window, however
+        many pods run. None = token taken; otherwise seconds until the oldest token frees up.
+        The outer re-check of last_used_at makes a lost race return 0 rows (on Postgres add
+        FOR UPDATE SKIP LOCKED to the subquery).
+        """
+        await self._rt()
+        cutoff = (now - timedelta(seconds=window_s)).isoformat()
+        got = self.db.execute(
+            "UPDATE dial_start_tokens SET last_used_at = ? WHERE last_used_at < ? AND id = ("
+            " SELECT id FROM dial_start_tokens WHERE id <= ? AND last_used_at < ?"
+            " ORDER BY last_used_at LIMIT 1) RETURNING id",
+            (now.isoformat(), cutoff, budget, cutoff),
+        ).fetchall()
+        self.db.commit()
+        if got:
+            return None
+        oldest = self.db.execute(
+            "SELECT MIN(last_used_at) FROM dial_start_tokens WHERE id <= ?", (budget,)
+        ).fetchone()[0]
+        frees_at = datetime.fromisoformat(oldest) + timedelta(seconds=window_s)
+        return max((frees_at - now).total_seconds(), 0.0)
 
     async def insert_attempt(self, borrower_id: int, attempt_no: int, started_at: datetime) -> int:
         await self._rt()

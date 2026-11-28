@@ -1,6 +1,8 @@
 """Dispatcher: workers pull borrowers off the queue and place calls."""
 import asyncio
 import logging
+import random
+from datetime import timedelta
 
 from .clock import SimClock
 from .config import PacerConfig
@@ -22,6 +24,8 @@ class Dispatcher:
         self.slots = slots
         self.clock = clock
         self.cfg = cfg
+        self.rng = random.Random()
+        store.ensure_start_tokens(cfg.dial_starts_per_window)
 
     async def handle(self, item: QueueItem) -> None:
         await self.slots.acquire()
@@ -33,12 +37,20 @@ class Dispatcher:
         finally:
             self.slots.release()  # exactly once per acquire, whatever happened below
 
+    async def _wait_for_start_token(self) -> None:
+        while True:
+            wait = await self.store.take_dial_start(
+                self.clock.now(), self.cfg.dial_starts_per_window,
+                self.cfg.dial_start_window_s + self.cfg.dial_start_guard_s)
+            if wait is None:
+                return
+            await self.clock.sleep(wait + self.rng.uniform(0, 2))  # jitter so waiters don't all wake together
+
     async def _call(self, b: Borrower) -> None:
-        attempt_no, attempt_id = b.attempts, None
+        attempt_no, attempt_id = b.attempts, None  # claim() already counted this attempt
         try:
-            attempt_no = await self.store.increment_attempts(b.id)
-            started = self.clock.now()
-            attempt_id = await self.store.insert_attempt(b.id, attempt_no, started)
+            attempt_id = await self.store.insert_attempt(b.id, attempt_no, self.clock.now())
+            await self._wait_for_start_token()
 
             log.info("dialing borrower=%s name=%s phone=%s due=INR %s attempt=%d",
                      b.id, b.name, b.phone, b.amount_due, attempt_no)
@@ -48,9 +60,12 @@ class Dispatcher:
                     timeout=self.cfg.dial_timeout_s / self.clock.speed,
                 )
             except RateLimited:
-                await self.store.finish_attempt(attempt_id, self.clock.now(), "rate_limited")
-                await self.store.schedule_retry(b.id, self.clock.now(), "rate_limited")
-                await self.queue.put(QueueItem(b.id, self.clock.now()))
+                # 429 = call never placed: refund the attempt, retry after the vendor window, jittered.
+                now = self.clock.now()
+                retry_at = now + timedelta(seconds=self.cfg.rate_limit_backoff_s * (1 + self.rng.random()))
+                await self.store.finish_attempt(attempt_id, now, "rate_limited")
+                await self.store.return_unplaced_attempt(b.id, retry_at)
+                log.warning("dial rate limited borrower=%s", b.id)
                 return
             except TelephonyError as e:
                 now = self.clock.now()

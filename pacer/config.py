@@ -22,6 +22,14 @@ class PacerConfig:
     # --- dialing ---
     dial_timeout_s: int = 600          # hard cap on a single call (setup + conversation)
 
+    # --- vendor pacing: one budget for the whole fleet, enforced in the DB ---
+    dial_starts_per_window: int = 28   # vendor allows 30 / 60 s per trunk; 2 spare
+    dial_start_window_s: int = 60
+    dial_start_guard_s: int = 20       # a token is reused only after window + guard, so lag between taking it
+                                       # and the vendor counting the start can't put two uses in one vendor window
+                                       # (sim on Windows: up to ~19 s = one timer tick at 1200x; prod: ~1-2 s)
+    rate_limit_backoff_s: int = 60     # after a 429 the borrower retries in 60-120 s (jittered)
+
     # --- compliance (RBI Fair Practices Code / recovery-agent norms) ---
     window_start: time = time(8, 0)
     window_end: time = time(19, 0)
