@@ -99,11 +99,15 @@ class Dispatcher:
             await self._after_call(b.id, attempt_no, "failed")
 
     async def _after_call(self, borrower_id: int, attempt_no: int, outcome: str) -> None:
-        if outcome in RETRYABLE and attempt_no < self.cfg.max_attempts_per_day:
-            at = next_attempt_at(self.clock.now(), attempt_no, self.cfg)
-            await self.store.schedule_retry(borrower_id, at, outcome)
-        else:
+        if outcome not in RETRYABLE:
             await self.store.close(borrower_id, outcome)
+            return
+        now = self.clock.now()
+        if attempt_no < self.cfg.max_attempts_per_day:
+            at = next_attempt_at(now, attempt_no, self.cfg)
+        else:
+            at = next_window_open(now, self.cfg)  # today's cap is used up; the count resets tomorrow
+        await self.store.schedule_retry(borrower_id, at, outcome)
 
     async def worker(self, wid: int, stop: asyncio.Event) -> None:
         while not stop.is_set():
