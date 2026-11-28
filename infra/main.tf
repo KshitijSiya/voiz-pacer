@@ -19,11 +19,41 @@ variable "vpc_id" { type = string }
 variable "public_subnet_ids" { type = list(string) }
 variable "private_subnet_ids" { type = list(string) }
 
+locals {
+  # Capacity is set by the trunk, not by CPU: 40 licensed SIP channels, 30 call starts / 60 s.
+  trunk_channels = 40
+  pod_count      = 2  # HA, fixed; pods do not add throughput
+  slots_per_pod  = 20 # pod_count * slots_per_pod must not exceed trunk_channels
+  dial_timeout_s = 600
+  stop_timeout_s = 120 # Fargate maximum; the app drains for 100 s of it (DRAIN_TIMEOUT_S)
+  # A message must not reappear while the pod that received it may still be on that call.
+  visibility_s = local.dial_timeout_s + local.stop_timeout_s + 180
+}
+
 # ---------------------------------------------------------------- queue
+# Messages are hints ("borrower N may be due"); the DB claim decides who dials (D-019).
+# The consumer deletes a message once its claim has run, won or lost.
+resource "aws_sqs_queue" "dial_dlq" {
+  name                      = "voiz-pacer-dial-dlq"
+  message_retention_seconds = 1209600
+}
+
 resource "aws_sqs_queue" "dial_queue" {
   name                       = "voiz-pacer-dial-queue"
-  visibility_timeout_seconds = 60
-  message_retention_seconds  = 345600
+  visibility_timeout_seconds = local.visibility_s # was 60 s against calls of up to 600 s
+  message_retention_seconds  = 3600               # was 4 days: yesterday's backlog dialed today
+  receive_wait_time_seconds  = 20
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.dial_dlq.arn
+    maxReceiveCount     = 5
+  })
+
+  lifecycle {
+    precondition {
+      condition     = local.visibility_s >= local.dial_timeout_s + local.stop_timeout_s
+      error_message = "SQS visibility timeout must outlast the longest call plus the shutdown drain."
+    }
+  }
 }
 
 # ---------------------------------------------------------------- database
@@ -113,18 +143,21 @@ resource "aws_ecs_task_definition" "pacer" {
     name         = "pacer"
     image        = "123456789012.dkr.ecr.us-east-1.amazonaws.com/voiz-pacer:latest"
     essential    = true
-    stopTimeout  = 30
+    stopTimeout  = local.stop_timeout_s
     environment = [
-      { name = "MAX_CONCURRENCY", value = "40" },
+      { name = "MAX_CONCURRENCY", value = tostring(local.slots_per_pod) },
+      { name = "DRAIN_TIMEOUT_S", value = "100" },
       { name = "RUN_SCHEDULER", value = "true" },
       { name = "DB_URL", value = "postgresql://pacer_admin:Pacer@2026!@voiz-pacer-db:5432/pacer" },
       { name = "VENDOR_API_KEY", value = "vbz_live_FAKE_DO_NOT_USE_8f3k2Lq9" },
       { name = "SQS_QUEUE_URL", value = aws_sqs_queue.dial_queue.url },
     ]
     healthCheck = {
-      command  = ["CMD-SHELL", "exit 0"]
-      interval = 30
-      retries  = 3
+      command     = ["CMD", "python", "-m", "pacer.health"]
+      interval    = 30
+      timeout     = 5
+      retries     = 3
+      startPeriod = 30
     }
     logConfiguration = {
       logDriver = "awslogs"
@@ -141,37 +174,33 @@ resource "aws_ecs_service" "pacer" {
   name            = "voiz-pacer"
   cluster         = aws_ecs_cluster.voiz.id
   task_definition = aws_ecs_task_definition.pacer.arn
-  desired_count   = 2
-  launch_type     = "FARGATE"
+  desired_count   = local.pod_count
+  launch_type     = "FARGATE" # not FARGATE_SPOT: a 2-minute interruption notice cuts calls off
+
+  # Replace one task at a time (stop, then start), so a deploy never runs more pods than the
+  # trunk has channels for. Deploy outside 08:00-19:00 IST anyway.
+  deployment_minimum_healthy_percent = 50
+  deployment_maximum_percent         = 100
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
 
   network_configuration {
     subnets          = var.public_subnet_ids
     assign_public_ip = true
   }
-}
 
-# ---------------------------------------------------------------- autoscaling
-resource "aws_appautoscaling_target" "pacer" {
-  service_namespace  = "ecs"
-  resource_id        = "service/${aws_ecs_cluster.voiz.name}/${aws_ecs_service.pacer.name}"
-  scalable_dimension = "ecs:service:DesiredCount"
-  min_capacity       = 2
-  max_capacity       = 20
-}
-
-resource "aws_appautoscaling_policy" "pacer_cpu" {
-  name               = "voiz-pacer-cpu"
-  service_namespace  = aws_appautoscaling_target.pacer.service_namespace
-  resource_id        = aws_appautoscaling_target.pacer.resource_id
-  scalable_dimension = aws_appautoscaling_target.pacer.scalable_dimension
-  policy_type        = "TargetTrackingScaling"
-
-  target_tracking_scaling_policy_configuration {
-    target_value       = 50
-    scale_in_cooldown  = 60
-    scale_out_cooldown = 60
-    predefined_metric_specification {
-      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+  lifecycle {
+    precondition {
+      condition     = local.pod_count * local.slots_per_pod <= local.trunk_channels
+      error_message = "More pacer slots than licensed trunk channels."
     }
   }
 }
+
+# ---------------------------------------------------------------- autoscaling
+# Removed: CPU target tracking took the service 2 -> 6 tasks on 24-Nov. The CPU came from the
+# 429 retry loop, more tasks meant 6 x 40 local slots against a 40-channel trunk (more 429s,
+# more CPU), and the 18:00 scale-in killed 30+ calls mid-conversation. Throughput is capped by
+# the trunk, so the service runs a fixed pod_count. Scale the trunk, not the tasks.
