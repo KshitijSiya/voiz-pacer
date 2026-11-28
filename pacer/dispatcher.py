@@ -62,8 +62,7 @@ class Dispatcher:
                 log.info("window closed before dial borrower=%s", b.id)
                 return
 
-            log.info("dialing borrower=%s name=%s phone=%s due=INR %s attempt=%d",
-                     b.id, b.name, b.phone, b.amount_due, attempt_no)
+            log.info("dialing borrower=%s attempt=%d", b.id, attempt_no)
             try:
                 result = await asyncio.wait_for(
                     self.tel.dial(b.id, b.phone),
@@ -81,7 +80,7 @@ class Dispatcher:
                 now = self.clock.now()
                 await self.store.finish_attempt(attempt_id, now, "failed")
                 await self._after_call(b.id, attempt_no, "failed")
-                log.warning("dial failed borrower=%s phone=%s err=%s", b.id, b.phone, e)
+                log.warning("dial failed borrower=%s attempt=%d err=%s", b.id, attempt_no, e)
                 return
             except asyncio.TimeoutError:
                 # INVITE went out but the carrier never answered; the vendor won't time it out for us.
@@ -92,7 +91,7 @@ class Dispatcher:
 
             await self.store.finish_attempt(attempt_id, self.clock.now(), result.outcome)
             await self._after_call(b.id, attempt_no, result.outcome)
-            log.info("call ended borrower=%s phone=%s outcome=%s", b.id, b.phone, result.outcome)
+            log.info("call ended borrower=%s attempt=%d outcome=%s", b.id, attempt_no, result.outcome)
         except Exception:
             log.exception("dial crashed borrower=%s", b.id)
             if attempt_id is not None:
