@@ -16,3 +16,8 @@ logs/*.log
 
 # Local working notes
 spec.md
+
+# Local secrets (template: .env.example)
+.env
+.env.*
+!.env.example
