@@ -4,8 +4,9 @@ within_calling_window() is the legal rule only. can_start_call() adds the operat
 buffer (D-002/D-013: no new dials in the last 10 minutes, so a call ends near 19:00).
 """
 import asyncio
-from datetime import timezone
+from datetime import datetime, timezone
 
+from pacer.clock import IST
 from pacer.compliance import within_calling_window
 from pacer.config import PacerConfig
 from tests.fakes import at, borrower, make_env
@@ -60,3 +61,27 @@ def test_queued_borrower_not_dialed_after_window_closes():
 
 def test_queued_borrower_not_dialed_inside_closing_buffer():
     _not_dialed_and_unclaimed(at(18, 52))
+
+
+def test_next_window_open_is_the_next_0800_ist():
+    from pacer.compliance import next_window_open
+    assert next_window_open(at(18, 55), cfg) == datetime(2026, 11, 25, 8, 0, tzinfo=IST)
+    assert next_window_open(at(19, 30), cfg) == datetime(2026, 11, 25, 8, 0, tzinfo=IST)
+    assert next_window_open(at(7, 0), cfg) == datetime(2026, 11, 24, 8, 0, tzinfo=IST)
+    assert next_window_open(at(20, 0, UTC), cfg) == datetime(2026, 11, 25, 8, 0, tzinfo=IST)  # 01:30 IST
+
+
+def test_cutoff_passing_while_waiting_for_start_token_defers_to_next_morning():
+    """Claimed at 18:49, but no vendor start token until ~18:50:20: refund and retry at 08:00 tomorrow."""
+    async def go():
+        env = make_env([borrower(1)], mode="ok", start=at(18, 49))
+        env.store.db.execute("UPDATE dial_start_tokens SET last_used_at = ?", (at(18, 49).isoformat(),))
+        env.store.db.commit()
+        await env.dispatcher.handle(env.item(1))
+        assert env.tel.dials == []
+        row = env.row(1)
+        assert row["status"] == "pending"
+        assert row["attempts"] == 0
+        assert datetime.fromisoformat(row["next_attempt_at"]) == datetime(2026, 11, 25, 8, 0, tzinfo=IST)
+        assert env.slots.free == env.cfg.max_concurrency
+    asyncio.run(go())
