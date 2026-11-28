@@ -1,0 +1,6 @@
+# Allow-list: the image needs the service code and nothing else.
+# Keeps .env, .git, tests, sim, results, logs (borrower PII) and infra out of the build context.
+*
+!pacer/
+**/__pycache__
+**/*.py[cod]
