@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Tooling caches
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# Runtime logs (keep the folder)
+logs/*.log
+
+# Local working notes
+spec.md
