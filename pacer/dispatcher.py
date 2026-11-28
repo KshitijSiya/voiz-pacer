@@ -5,6 +5,7 @@ import random
 from datetime import timedelta
 
 from .clock import SimClock
+from .compliance import can_start_call, next_window_open
 from .config import PacerConfig
 from .retry import RETRYABLE, next_attempt_at
 from .scheduler import QueueItem
@@ -30,6 +31,8 @@ class Dispatcher:
     async def handle(self, item: QueueItem) -> None:
         await self.slots.acquire()
         try:
+            if not can_start_call(self.clock.now(), self.cfg):
+                return  # backlog left over from before the cutoff; the scheduler re-offers it tomorrow
             # Queue items are only hints: duplicates and stale items are normal, the claim decides.
             b = await self.store.claim(item.borrower_id, self.clock.now(), self.cfg.max_attempts_per_day)
             if b is not None:
@@ -51,6 +54,13 @@ class Dispatcher:
         try:
             attempt_id = await self.store.insert_attempt(b.id, attempt_no, self.clock.now())
             await self._wait_for_start_token()
+            now = self.clock.now()
+            if not can_start_call(now, self.cfg):
+                # Cutoff passed while waiting for a start token: no call placed, so refund and try tomorrow.
+                await self.store.finish_attempt(attempt_id, now, "window_closed")
+                await self.store.return_unplaced_attempt(b.id, next_window_open(now, self.cfg), "window_closed")
+                log.info("window closed before dial borrower=%s", b.id)
+                return
 
             log.info("dialing borrower=%s name=%s phone=%s due=INR %s attempt=%d",
                      b.id, b.name, b.phone, b.amount_due, attempt_no)
@@ -64,7 +74,7 @@ class Dispatcher:
                 now = self.clock.now()
                 retry_at = now + timedelta(seconds=self.cfg.rate_limit_backoff_s * (1 + self.rng.random()))
                 await self.store.finish_attempt(attempt_id, now, "rate_limited")
-                await self.store.return_unplaced_attempt(b.id, retry_at)
+                await self.store.return_unplaced_attempt(b.id, retry_at, "rate_limited")
                 log.warning("dial rate limited borrower=%s", b.id)
                 return
             except TelephonyError as e:

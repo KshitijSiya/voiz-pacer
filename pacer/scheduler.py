@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .clock import SimClock
-from .compliance import within_calling_window
+from .compliance import can_start_call
 from .config import PacerConfig
 from .store import Store
 
@@ -31,7 +31,7 @@ class Scheduler:
 
     async def tick(self) -> int:
         now = self.clock.now()
-        if not within_calling_window(now, self.cfg):
+        if not can_start_call(now, self.cfg):
             return 0
         if self.queue.qsize() >= self.cfg.queue_high_watermark:
             return 0

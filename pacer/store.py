@@ -113,13 +113,13 @@ class Store:
         self.db.commit()
         return Borrower(**dict(rows[0])) if rows else None
 
-    async def return_unplaced_attempt(self, borrower_id: int, retry_at: datetime) -> None:
-        """The vendor refused the dial (429), so no call was placed: give the attempt back."""
+    async def return_unplaced_attempt(self, borrower_id: int, retry_at: datetime, reason: str) -> None:
+        """No call was placed (vendor 429, or the window closed before dialing): give the attempt back."""
         await self._rt()
         self.db.execute(
             "UPDATE borrowers SET status = 'pending', attempts = attempts - 1, next_attempt_at = ?,"
-            " last_outcome = 'rate_limited' WHERE id = ? AND status = 'in_progress'",
-            (retry_at.isoformat(), borrower_id),
+            " last_outcome = ? WHERE id = ? AND status = 'in_progress'",
+            (retry_at.isoformat(), reason, borrower_id),
         )
         self.db.commit()
 

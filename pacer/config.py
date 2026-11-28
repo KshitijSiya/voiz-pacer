@@ -32,7 +32,8 @@ class PacerConfig:
 
     # --- compliance (RBI Fair Practices Code / recovery-agent norms) ---
     window_start: time = time(8, 0)
-    window_end: time = time(19, 0)
+    window_end: time = time(19, 0)     # exclusive: last legal start is 18:59:59
+    last_dial_buffer_min: int = 10     # no new dials after 18:50 so calls end near 19:00 (assumption, D-002)
     max_attempts_per_day: int = 3
 
     # --- retry ---
