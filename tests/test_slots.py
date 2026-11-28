@@ -28,3 +28,16 @@ def test_release_never_exceeds_capacity():
         await asyncio.sleep(0)
         assert pool.free <= pool.capacity
     asyncio.run(go())
+
+
+def test_waiter_gets_slot_after_release():
+    async def go():
+        pool = SlotPool(1)
+        await pool.acquire()
+        waiter = asyncio.create_task(pool.acquire())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        pool.release()
+        await asyncio.wait_for(waiter, timeout=1)
+        assert pool.free == 0
+    asyncio.run(go())
