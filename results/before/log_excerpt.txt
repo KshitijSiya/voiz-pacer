@@ -1,0 +1,51 @@
+# Redacted excerpts from logs/before_default_seed7.log (seed 7, defaults)
+# Names, phone numbers and amounts replaced; local paths shortened.
+
+## First lines (scheduler enqueue + dial lines that leak PII)
+INFO pacer.scheduler sched-0 enqueued 200 borrowers (queue=200)
+INFO pacer.scheduler sched-1 enqueued 200 borrowers (queue=360)
+INFO pacer.dispatcher dialing borrower=1 name=<REDACTED> phone=<PHONE> due=INR <AMT> attempt=1
+INFO pacer.dispatcher dialing borrower=2 name=<REDACTED> phone=<PHONE> due=INR <AMT> attempt=1
+INFO pacer.dispatcher dialing borrower=3 name=<REDACTED> phone=<PHONE> due=INR <AMT> attempt=1
+INFO pacer.dispatcher dialing borrower=4 name=<REDACTED> phone=<PHONE> due=INR <AMT> attempt=1
+
+## First unhandled error (log line 789, full traceback)
+ERROR pacer.dispatcher worker 7: unhandled error for borrower 42
+Traceback (most recent call last):
+  File "<stdlib>/asyncio/tasks.py", line 507, in wait_for
+    return await fut
+           ^^^^^^^^^
+  File "pacer/telephony.py", line 76, in dial
+    await self.clock.sleep(3600)
+  File "pacer/clock.py", line 28, in sleep
+    await asyncio.sleep(max(sim_seconds, 0) / self.speed)
+  File "<stdlib>/asyncio/tasks.py", line 718, in sleep
+    return await future
+           ^^^^^^^^^^^^
+asyncio.exceptions.CancelledError
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "pacer/dispatcher.py", line 77, in worker
+    await self.handle(item)
+  File "pacer/dispatcher.py", line 40, in handle
+    result = await asyncio.wait_for(
+             ^^^^^^^^^^^^^^^^^^^^^^^
+    ...<2 lines>...
+    )
+    ^
+  File "<stdlib>/asyncio/tasks.py", line 506, in wait_for
+    async with timeouts.timeout(timeout):
+               ~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "<stdlib>/asyncio/timeouts.py", line 116, in __aexit__
+    raise TimeoutError from exc_val
+TimeoutError
+
+## Unhandled errors per scenario (count == slots leaked)
+concurrency120         unhandled= 119 TimeoutError= 119
+default_seed7          unhandled=  40 TimeoutError=  40
+default_seed7_rerun    unhandled=  40 TimeoutError=  40
+hang005                unhandled=  40 TimeoutError=  40
+replicas3              unhandled=  40 TimeoutError=  40
+seed42                 unhandled=  40 TimeoutError=  40
