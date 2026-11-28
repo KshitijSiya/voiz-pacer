@@ -84,10 +84,21 @@ class Store:
         return [Borrower(**dict(r)) for r in rows]
 
     # ---- writes --------------------------------------------------------
-    async def mark_in_progress(self, borrower_id: int) -> None:
+    async def claim(self, borrower_id: int, now: datetime, max_attempts: int) -> Optional[Borrower]:
+        """Atomically take a borrower for dialing, only if still due and eligible.
+
+        Check and write are one conditional UPDATE, so of any number of workers or pods
+        racing for the same borrower exactly one wins. None = someone else has it,
+        it's closed, its backoff hasn't passed, or it's out of attempts.
+        """
         await self._rt()
-        self.db.execute("UPDATE borrowers SET status = 'in_progress' WHERE id = ?", (borrower_id,))
+        rows = self.db.execute(
+            "UPDATE borrowers SET status = 'in_progress' WHERE id = ? AND status = 'pending'"
+            " AND next_attempt_at <= ? AND attempts < ? RETURNING *",
+            (borrower_id, now.isoformat(), max_attempts),
+        ).fetchall()
         self.db.commit()
+        return Borrower(**dict(rows[0])) if rows else None
 
     async def increment_attempts(self, borrower_id: int) -> int:
         await self._rt()

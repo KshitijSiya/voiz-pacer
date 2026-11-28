@@ -7,7 +7,7 @@ from .config import PacerConfig
 from .retry import RETRYABLE, next_attempt_at
 from .scheduler import QueueItem
 from .slots import SlotPool
-from .store import Store
+from .store import Borrower, Store
 from .telephony import MockTelephony, RateLimited, TelephonyError
 
 log = logging.getLogger("pacer.dispatcher")
@@ -24,14 +24,18 @@ class Dispatcher:
         self.cfg = cfg
 
     async def handle(self, item: QueueItem) -> None:
-        b = await self.store.get(item.borrower_id)
-        if b.status == "in_progress":
-            return  # another worker already has this borrower
-
         await self.slots.acquire()
+        try:
+            # Queue items are only hints: duplicates and stale items are normal, the claim decides.
+            b = await self.store.claim(item.borrower_id, self.clock.now(), self.cfg.max_attempts_per_day)
+            if b is not None:
+                await self._call(b)
+        finally:
+            self.slots.release()  # exactly once per acquire, whatever happened below
+
+    async def _call(self, b: Borrower) -> None:
         attempt_no, attempt_id = b.attempts, None
         try:
-            await self.store.mark_in_progress(b.id)
             attempt_no = await self.store.increment_attempts(b.id)
             started = self.clock.now()
             attempt_id = await self.store.insert_attempt(b.id, attempt_no, started)
@@ -69,8 +73,6 @@ class Dispatcher:
             if attempt_id is not None:
                 await self.store.finish_attempt(attempt_id, self.clock.now(), "error")
             await self._after_call(b.id, attempt_no, "failed")
-        finally:
-            self.slots.release()  # exactly once per acquire, whatever happened above
 
     async def _after_call(self, borrower_id: int, attempt_no: int, outcome: str) -> None:
         if outcome in RETRYABLE and attempt_no < self.cfg.max_attempts_per_day:
