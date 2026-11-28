@@ -613,7 +613,7 @@ locals {
     RateLimited   = "\"dial rate limited\""
     DialTimeouts  = "\"dial timed out\""
     Errors        = "ERROR"
-    PhoneRedacted = "\"<phone>\""
+    PhoneRedacted = "?\"<phone>\" ?\"phone=\"" # masked number, or the pre-fix raw phone= field
     PodsRecovered = "\"stranded in_progress by a dead pod\""
     CallsCutOff   = "\"call interrupted by shutdown\""
   }
@@ -623,7 +623,7 @@ locals {
     vendor-429-storm = ["RateLimited", 30, 300, 1, "More than 30 vendor 429s in 5 min: start budget broken, or another user on the trunk (C5)"]
     dial-timeouts    = ["DialTimeouts", 20, 900, 1, "More than 20 hung INVITEs in 15 min: carrier trouble; each holds a channel for 10 min (C1)"]
     errors           = ["Errors", 5, 300, 1, "Pacer ERROR lines: unexpected exceptions on the dial path"]
-    pii-in-logs      = ["PhoneRedacted", 0, 300, 1, "A phone number reached a log line (masked by the safety net): a code path logs PII, fix it (DPDP, C7)"]
+    pii-in-logs      = ["PhoneRedacted", 0, 300, 1, "A phone number reached a log line (raw, or masked by the safety net): a code path logs PII, fix it (DPDP, C7)"]
     pod-died         = ["PodsRecovered", 0, 300, 1, "Rows recovered from a pod that died without draining (OOM, SIGKILL, AZ loss)"]
     calls-cut-off    = ["CallsCutOff", 0, 300, 1, "Calls cut off at shutdown: a deploy or stop during calling hours, or calls longer than the drain"]
   }
@@ -664,7 +664,7 @@ resource "aws_cloudwatch_metric_alarm" "log" {
 # terraform validate doesn't check metric-math expressions: try it in the console first.
 resource "aws_cloudwatch_metric_alarm" "dials_stalled" {
   alarm_name          = "${local.name}-dials-stalled"
-  alarm_description   = "No dials for 30 min during calling hours: pacer stalled (24-Nov: leaked slots)"
+  alarm_description   = "No dials for 10 min during calling hours: pacer stalled (24-Nov: leaked slots)"
   comparison_operator = "LessThanThreshold"
   threshold           = 1
   evaluation_periods  = 2
@@ -677,14 +677,14 @@ resource "aws_cloudwatch_metric_alarm" "dials_stalled" {
     metric {
       namespace   = "VOIZ/Pacer"
       metric_name = "DialsPlaced"
-      period      = 900
+      period      = 300
       stat        = "Sum"
     }
   }
   metric_query {
     id          = "in_hours"
     expression  = "IF(HOUR(FILL(dials, 0)) >= 3 AND HOUR(FILL(dials, 0)) < 13, FILL(dials, 0), 1)"
-    label       = "Dials per 15 min, calling hours only"
+    label       = "Dials per 5 min, calling hours only"
     return_data = true
   }
 }
