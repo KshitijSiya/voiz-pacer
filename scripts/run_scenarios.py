@@ -21,6 +21,8 @@ SCENARIOS = {
     "replicas3": ["--replicas", "3"],
     "hang005": ["--hang-rate", "0.05"],
     "concurrency120": ["--concurrency", "120"],
+    # Untuned: a seed and hang rate never used while fixing, to check the fixes aren't fitted to the above.
+    "untuned_seed99_hang01": ["--seed", "99", "--hang-rate", "0.1"],
 }
 
 

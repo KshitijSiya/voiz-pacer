@@ -40,3 +40,7 @@ Max queue depth stays at 500–690 every hour until 19:00, even after dialing ha
 - **Run-to-run noise is large** for some metrics (seed 7 vs rerun: dups 164/96, 429s 352/497, latest dial 12:43/14:17) because the sim clock is real time. Before/after claims will use several runs and seeds.
 - The mock vendor models only the 30-starts/60s limit, not the 40-channel trunk cap. At concurrency 120 the real trunk would also reject calls beyond 40 concurrent channels, so these numbers *understate* the harm of that change.
 - `borrowers_over_attempt_cap` depends on how long the pacer lives (retries are ≥30 min later), so it can read 0 simply because the pacer died early (replicas 3, hang 0.05).
+
+## Added in P5
+
+`untuned_seed99_hang01.json` (`--seed 99 --hang-rate 0.1`) was run from the baseline commit `03e9d52` during P5, as the "before" for the untuned scenario: 427 dials, dead by 10:27, 40 rows stuck `in_progress`, 1073 log lines with phone numbers. See [results/after](../after/README.md).
